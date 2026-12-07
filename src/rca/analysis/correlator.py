@@ -1,4 +1,4 @@
-"""Build correlation between AAP job logs and Splunk pod logs."""
+"""Build correlation between AAP job logs and selected Step 2 evidence."""
 
 import json
 import socket
@@ -24,6 +24,23 @@ def _mark_splunk_unavailable(results: dict[str, Any], exc: Exception) -> dict[st
     results["skipped"] = True
     results["reason"] = f"Splunk is unavailable: {exc}"
     return results
+
+
+def _parse_timestamp(value: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _timestamp_sort_key(event: dict[str, Any]) -> datetime:
+    parsed = _parse_timestamp(str(event.get("timestamp") or ""))
+    return parsed or datetime.min.replace(tzinfo=timezone.utc)
 
 
 @trace(name="Fetch correlated Splunk logs", span_type=SpanType.CHAIN if SpanType else None)
@@ -57,6 +74,7 @@ def fetch_correlated_logs(
         "namespace": namespace,
         "query_time_window": {"earliest": earliest, "latest": latest},
         "fetched_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "datasource": "splunk",
         "ocp_logs": [],
         "errors": [],
         "pods_found": [],
@@ -183,16 +201,21 @@ def build_correlation_timeline(
     splunk_logs: dict[str, Any],
 ) -> dict[str, Any]:
     """
-    Build a unified timeline correlating AAP and Splunk events.
+    Build a unified timeline correlating AAP and Step 2 log events.
 
     Args:
         job_context: Parsed job context from step 1
-        splunk_logs: Splunk logs from step 2
+        splunk_logs: Selected log evidence from step 2
 
     Returns:
         Correlation timeline with merged events
     """
     timeline_events = []
+    evidence_source = (
+        "k8s_live"
+        if splunk_logs.get("datasource") == "k8s_live"
+        else "splunk_ocp"
+    )
 
     # Add AAP failed task events
     for task in job_context.get("failed_tasks", []):
@@ -211,14 +234,14 @@ def build_correlation_timeline(
             }
         )
 
-    # Add Splunk error events
+    # Add error events from the selected Step 2 evidence source
     for log in splunk_logs.get("error_logs", []):
         msg = log.get("message", "")
         if any(kw in msg.lower() for kw in ["error", "failed", "fatal", "exception"]):
             timeline_events.append(
                 {
                     "timestamp": log.get("timestamp", ""),
-                    "source": "splunk_ocp",
+                    "source": evidence_source,
                     "event_type": "pod_error",
                     "summary": f"Error in pod '{log.get('pod_name')}'",
                     "details": {
@@ -229,8 +252,29 @@ def build_correlation_timeline(
                 }
             )
 
+    # Add Kubernetes Warning events
+    for event in splunk_logs.get("warning_events", []):
+        object_kind = event.get("object_kind") or "object"
+        object_name = event.get("object_name") or "unknown"
+        reason = event.get("reason") or "Warning"
+        timeline_events.append(
+            {
+                "timestamp": event.get("timestamp", ""),
+                "source": "k8s_live",
+                "event_type": "warning",
+                "summary": f"{reason} on {object_kind}/{object_name}",
+                "details": {
+                    "reason": event.get("reason"),
+                    "message": str(event.get("message") or "")[:500],
+                    "object_kind": event.get("object_kind"),
+                    "object_name": event.get("object_name"),
+                    "count": event.get("count"),
+                },
+            }
+        )
+
     # Sort by timestamp
-    timeline_events.sort(key=lambda x: x.get("timestamp", ""))
+    timeline_events.sort(key=_timestamp_sort_key)
 
     # Analyze correlation
     correlation_analysis = _analyze_correlation(job_context, splunk_logs)
@@ -258,7 +302,7 @@ def _analyze_correlation(
     job_context: dict[str, Any],
     splunk_logs: dict[str, Any],
 ) -> dict[str, Any]:
-    """Analyze correlation strength between job and Splunk logs."""
+    """Analyze correlation strength between the job and selected log evidence."""
     guid = job_context.get("guid", "")
     namespace = job_context.get("namespace", "")
     job_start = job_context.get("time_window", {}).get("started", "")
@@ -271,21 +315,35 @@ def _analyze_correlation(
     }
 
     # Check time overlap
-    splunk_timestamps = [
+    evidence_timestamps = [
         log.get("timestamp", "") for log in splunk_logs.get("ocp_logs", []) if log.get("timestamp")
     ]
+    evidence_timestamps.extend(
+        event.get("timestamp", "")
+        for event in splunk_logs.get("warning_events", [])
+        if event.get("timestamp")
+    )
 
     time_overlap = False
     splunk_first = None
     splunk_last = None
 
-    if splunk_timestamps:
-        splunk_first = min(splunk_timestamps)
-        splunk_last = max(splunk_timestamps)
-
-        # Simple overlap check (both are ISO format strings)
-        if job_start and job_end and splunk_first and splunk_last:
-            time_overlap = not (splunk_last < job_start or splunk_first > job_end)
+    parsed_evidence = []
+    for timestamp in evidence_timestamps:
+        parsed = _parse_timestamp(timestamp)
+        if parsed is not None:
+            parsed_evidence.append((timestamp, parsed))
+    if parsed_evidence:
+        splunk_first, first_time = min(
+            parsed_evidence, key=lambda item: item[1]
+        )
+        splunk_last, last_time = max(
+            parsed_evidence, key=lambda item: item[1]
+        )
+        job_start_time = _parse_timestamp(job_start)
+        job_end_time = _parse_timestamp(job_end)
+        if job_start_time and job_end_time:
+            time_overlap = not (last_time < job_start_time or first_time > job_end_time)
 
     # Check pod references
     job_pod_refs = [p["pod_name"] for p in job_context.get("pod_references", [])]

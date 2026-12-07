@@ -1,5 +1,14 @@
 {{- $sshConfig := .Values.ssh | default dict -}}
 {{- $jumpboxAlias := $sshConfig.jumpboxAlias | default "ci-jumpbox" -}}
+{{- $k8sConfig := .Values.k8s | default dict -}}
+{{- $kubeconfigPath := $k8sConfig.mountPath | default "/workspace/.kube/config" -}}
+{{- $kubeconfigKey := $k8sConfig.kubeconfigKey | default "kubeconfig" -}}
+{{- $clusterKubeconfigs := $k8sConfig.clusterKubeconfigs | default dict -}}
+{{- $clusterKubeconfigMountPath := $k8sConfig.clusterKubeconfigMountPath | default "/workspace/.kube/clusters" -}}
+{{- $clusterKubeconfigPaths := dict -}}
+{{- range $cluster, $key := $clusterKubeconfigs -}}
+{{- $_ := set $clusterKubeconfigPaths $cluster (printf "%s/%s" $clusterKubeconfigMountPath $key) -}}
+{{- end -}}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -28,7 +37,7 @@ spec:
             args:
             - |
               echo "[INIT] Setting up SSH and configs..."
-              mkdir -p /workspace/.ssh /workspace/.claude /workspace/.rca
+              mkdir -p /workspace/.ssh /workspace/.claude /workspace/.rca /workspace/.kube
               cp /tmp/ssh-secret/id_ed25519 /workspace/.ssh/id_ed25519
               chmod 600 /workspace/.ssh/id_ed25519
               cat > /workspace/.ssh/config <<EOF
@@ -135,6 +144,21 @@ spec:
               value: {{ $jumpboxAlias | quote }}
             - name: RCA_MAX_PARALLEL_JOBS
               value: {{ .Values.cronjob.maxParallelJobs | default 5 | quote }}
+            {{- if $k8sConfig.enabled }}
+            {{- if $clusterKubeconfigs }}
+            - name: K8S_CLUSTER_KUBECONFIG_MAP
+              value: {{ $clusterKubeconfigPaths | toJson | quote }}
+            {{- else }}
+            - name: KUBECONFIG_PATH
+              value: {{ $kubeconfigPath | quote }}
+            {{- end }}
+            {{- with $k8sConfig.context }}
+            - name: K8S_CONTEXT
+              value: {{ . | quote }}
+            {{- end }}
+            - name: K8S_CLUSTER_CONTEXT_MAP
+              value: {{ $k8sConfig.clusterContexts | default dict | toJson | quote }}
+            {{- end }}
             resources:
               requests:
                 cpu: {{ .Values.resources.requests.cpu }}
@@ -148,6 +172,18 @@ spec:
             - name: ssh-secret
               mountPath: /tmp/ssh-secret
               readOnly: true
+            {{- if $k8sConfig.enabled }}
+            {{- if $clusterKubeconfigs }}
+            - name: kubeconfigs
+              mountPath: {{ $clusterKubeconfigMountPath | quote }}
+              readOnly: true
+            {{- else }}
+            - name: kubeconfig
+              mountPath: {{ $kubeconfigPath | quote }}
+              subPath: {{ $kubeconfigKey | quote }}
+              readOnly: true
+            {{- end }}
+            {{- end }}
           volumes:
           - name: workspace
             persistentVolumeClaim:
@@ -169,3 +205,24 @@ spec:
           - name: ssh-secret
             secret:
               secretName: {{ .Values.secrets.names.sshKey }}
+          {{- if $k8sConfig.enabled }}
+          {{- if $clusterKubeconfigs }}
+          - name: kubeconfigs
+            secret:
+              secretName: {{ required "k8s.existingSecret is required when k8s.enabled=true" $k8sConfig.existingSecret }}
+              defaultMode: 0440
+              items:
+              {{- range $cluster, $key := $clusterKubeconfigs }}
+              - key: {{ $key | quote }}
+                path: {{ $key | quote }}
+              {{- end }}
+          {{- else }}
+          - name: kubeconfig
+            secret:
+              secretName: {{ required "k8s.existingSecret is required when k8s.enabled=true" $k8sConfig.existingSecret }}
+              defaultMode: 0440
+              items:
+              - key: {{ $kubeconfigKey | quote }}
+                path: {{ $kubeconfigKey | quote }}
+          {{- end }}
+          {{- end }}

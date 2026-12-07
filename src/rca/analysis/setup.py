@@ -44,7 +44,7 @@ def check_python_venv(project_root: Path) -> dict:
 
     try:
         result = subprocess.run(
-            [str(python), "-c", "import dotenv, psycopg2, requests, yaml"],
+            [str(python), "-c", "import dotenv, kubernetes, psycopg2, requests, yaml"],
             capture_output=True,
             text=True,
             timeout=10,

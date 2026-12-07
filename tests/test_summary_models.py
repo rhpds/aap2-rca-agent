@@ -103,6 +103,7 @@ def test_models_preserve_valid_payloads_and_open_properties(model, data) -> None
         {"recommendations": [{"fix": {"status": "proposed", "base_sha": "abc", "diff": None}}]},
         {"analyzed_at": "2026-10-28T13:15:00+01:00"},
         {"evidence": [{"source": "agnosticd_code", "timestamp": "", "message": "Configuration"}]},
+        {"evidence": [{"source": "k8s_live", "timestamp": "", "message": "Pod warning"}]},
         {"correlation": {"method": "custom", "identifiers": {"extension": True}}},
         {
             "causal_chain": [
@@ -210,3 +211,38 @@ def test_detail_accepts_worked_example() -> None:
         (Path(__file__).parent.parent / "docs/design/root-cause-example.json").read_text()
     )
     _assert_parity(RootCauseDetail, example, valid=True)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "aap_job",
+        "splunk_ocp",
+        "k8s_live",
+        "agnosticv_config",
+        "agnosticd_code",
+    ],
+)
+def test_analysis_summary_accepts_all_evidence_sources(source: str) -> None:
+    data = _summary()
+    data["evidence"] = [
+        {"source": source, "timestamp": "", "message": "Evidence"}
+    ]
+    _assert_parity(AnalysisSummary, data, valid=True)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "aap_job",
+        "splunk_ocp",
+        "k8s_live",
+        "agnosticv_config",
+        "agnosticd_code",
+        "related_job",
+    ],
+)
+def test_root_cause_detail_accepts_all_evidence_sources(source: str) -> None:
+    data = _detail()
+    data["evidence"][0]["source"] = source
+    _assert_parity(RootCauseDetail, data, valid=True)

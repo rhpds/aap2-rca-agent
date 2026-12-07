@@ -38,6 +38,7 @@ def test_fetch_correlated_logs_calls_client(mock_client_class, mock_config):
     # Verify structure of results
     assert results["job_id"] == "123"
     assert results["guid"] == "guid-1"
+    assert results["datasource"] == "splunk"
     assert "ocp_logs" in results
     assert "pods_found" in results
 

@@ -25,7 +25,9 @@ Category = Literal[
     "unknown",
 ]
 Confidence = Literal["high", "medium", "low"]
-EvidenceSource = Literal["aap_job", "splunk_ocp", "agnosticv_config", "agnosticd_code"]
+EvidenceSource = Literal[
+    "aap_job", "splunk_ocp", "k8s_live", "agnosticv_config", "agnosticd_code"
+]
 Relationship = Literal["direct_cause", "contributing_factor"]
 # Constraints precede the validator so model_json_schema retains JSON bounds.
 EvidenceRef = Annotated[int, Field(ge=0), BeforeValidator(normalize_json_integer)]
@@ -53,7 +55,7 @@ class SummaryTimeOverlap(SchemaModel):
 
 
 class SummaryCorrelation(SchemaModel):
-    method: str = Field(description="How AAP job was correlated to Splunk logs")
+    method: str = Field(description="How AAP job was correlated to selected Step 2 evidence")
     identifiers: SummaryIdentifiers
     time_overlap: SummaryTimeOverlap = None
 
@@ -151,7 +153,12 @@ class AnalysisSummary(SchemaModel):
 
 class RootCauseEvidence(ClosedSchemaModel):
     source: Literal[
-        "aap_job", "splunk_ocp", "agnosticv_config", "agnosticd_code", "related_job"
+        "aap_job",
+        "splunk_ocp",
+        "k8s_live",
+        "agnosticv_config",
+        "agnosticd_code",
+        "related_job",
     ]
     job_id: str
     timestamp: str | None

@@ -15,6 +15,7 @@ dependencies = [
     "anthropic>=2.3.0",
     "claude-agent-sdk==0.2.162",
     "jsonschema>=4.0",
+    "kubernetes>=31.0.0,<35.0.0",
     "mlflow==3.11.1",
     "psycopg2-binary>=2.9.0",
     "pydantic>=2.0,<3",

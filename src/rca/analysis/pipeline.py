@@ -20,6 +20,7 @@ from . import cost_estimate
 from .correlator import build_correlation_timeline, fetch_correlated_logs
 from .github_fetcher import GitHubAnalyzer, GitHubAuthenticationError, GitHubClient
 from .job_parser import parse_job_log
+from .k8s_client import K8sClient
 from .log_fetcher import fetch_job_log
 
 logger = logging.getLogger(__name__)
@@ -191,6 +192,121 @@ def load_job_context(
     return path, requested_job_id, context
 
 
+def _step_two_placeholder(
+    job_id: str,
+    job_context: dict[str, Any],
+    reason: str,
+    errors: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "job_id": job_id,
+        "guid": job_context.get("guid", ""),
+        "namespace": job_context.get("namespace", ""),
+        "datasource": "unavailable",
+        "ocp_logs": [],
+        "error_logs": [],
+        "pods_found": [],
+        "warning_events": [],
+        "object_state": [],
+        "skipped": True,
+        "reason": reason,
+        "errors": list(errors or []),
+    }
+
+
+def _evidence_has_data(evidence: dict[str, Any]) -> bool:
+    return any(
+        evidence.get(key)
+        for key in (
+            "ocp_logs",
+            "error_logs",
+            "pods_found",
+            "warning_events",
+            "object_state",
+        )
+    )
+
+
+def _fetch_kubernetes_evidence(
+    config: Config,
+    job_context: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    namespace = str(job_context.get("namespace") or "").strip()
+    if not namespace:
+        return None, [
+            "namespace_missing: Step 1 did not extract a namespace for the failed job"
+        ]
+
+    k8s_errors = config.validate_k8s(job_context.get("cluster"))
+    if k8s_errors:
+        return None, k8s_errors
+
+    try:
+        with K8sClient(config, job_context.get("cluster")) as client:
+            evidence = client.fetch_correlated_evidence(job_context)
+    except Exception as exc:
+        logger.warning(
+            "[Step 2] Kubernetes live evidence failed for job_id=%s: %s",
+            job_context.get("job_id"),
+            exc,
+        )
+        return None, [f"Kubernetes live evidence failed: {exc}"]
+
+    if evidence.get("skipped") or (
+        evidence.get("errors") and not _evidence_has_data(evidence)
+    ):
+        return None, list(
+            evidence.get("errors")
+            or [str(evidence.get("reason") or "Kubernetes evidence unavailable")]
+        )
+
+    logger.info(
+        "[Step 2] Using Kubernetes live evidence for job_id=%s cluster=%s",
+        evidence.get("job_id"),
+        job_context.get("cluster") or "default",
+    )
+    return evidence, []
+
+
+def _fetch_splunk_evidence(
+    config: Config,
+    job_context: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    splunk_errors = config.validate_splunk()
+    if splunk_errors:
+        return None, splunk_errors
+
+    try:
+        evidence = fetch_correlated_logs(config, job_context)
+    except Exception as exc:
+        logger.warning(
+            "[Step 2] Splunk fallback failed for job_id=%s: %s",
+            job_context.get("job_id"),
+            exc,
+        )
+        return None, [f"Splunk fallback failed: {exc}"]
+
+    evidence.setdefault("datasource", "splunk")
+    error_details = [
+        str(error) for error in (evidence.get("errors") or []) if error
+    ]
+    if evidence.get("skipped") or (
+        error_details and not _evidence_has_data(evidence)
+    ):
+        reason = str(
+            evidence.get("reason")
+            or "; ".join(error_details)
+            or "Splunk is unavailable"
+        )
+        return None, error_details or [reason]
+
+    logger.info(
+        "[Step 2] Using Splunk fallback evidence for job_id=%s",
+        evidence.get("job_id"),
+    )
+    return evidence, []
+
+
 def run_analysis(
     *,
     config: Config,
@@ -212,33 +328,29 @@ def run_analysis(
     analysis_dir = config.analysis_dir / parsed_job_id
     save_step(analysis_dir, 1, job_context)
 
-    splunk_errors = config.validate_splunk()
-    if splunk_errors:
-        splunk_logs: dict[str, Any] = {
-            "job_id": parsed_job_id,
-            "ocp_logs": [],
-            "error_logs": [],
-            "pods_found": [],
-            "skipped": True,
-            "reason": "; ".join(splunk_errors),
-        }
-    else:
-        try:
-            splunk_logs = fetch_correlated_logs(config, job_context)
-        except Exception as exc:
-            logger.warning("[Step 2] Splunk query failed for job_id=%s: %s", parsed_job_id, exc)
-            splunk_logs = {
-                "job_id": parsed_job_id,
-                "ocp_logs": [],
-                "error_logs": [],
-                "pods_found": [],
-                "skipped": True,
-                "reason": f"Splunk is unavailable: {exc}",
-                "errors": [str(exc)],
-            }
-    save_step(analysis_dir, 2, splunk_logs)
+    step_two_evidence, k8s_errors = _fetch_kubernetes_evidence(config, job_context)
+    if step_two_evidence is None:
+        step_two_evidence, splunk_errors = _fetch_splunk_evidence(
+            config, job_context
+        )
+        if step_two_evidence is not None:
+            step_two_evidence["fallback_reason"] = (
+                "; ".join(k8s_errors) or "Kubernetes evidence unavailable"
+            )
+        else:
+            errors = k8s_errors + splunk_errors
+            reason = "Kubernetes evidence unavailable; Splunk fallback unavailable"
+            if errors:
+                reason = f"{reason}: {'; '.join(errors)}"
+            step_two_evidence = _step_two_placeholder(
+                parsed_job_id,
+                job_context,
+                reason,
+                errors,
+            )
+    save_step(analysis_dir, 2, step_two_evidence)
 
-    correlation = build_correlation_timeline(job_context, splunk_logs)
+    correlation = build_correlation_timeline(job_context, step_two_evidence)
     save_step(analysis_dir, 3, correlation)
 
     if not config.github_token or config.github_token == "your-github-token":
@@ -275,7 +387,7 @@ def run_analysis(
         job_id=parsed_job_id,
         analysis_dir=analysis_dir,
         job_context=job_context,
-        splunk_logs=splunk_logs,
+        splunk_logs=step_two_evidence,
         correlation=correlation,
         github_fetch_history=github_fetch_history,
         cost_estimate=cost,

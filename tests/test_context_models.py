@@ -57,6 +57,21 @@ def test_correlation_nullable_fields_and_open_nested_objects_round_trip():
     assert CorrelationTimeline.model_validate(data).model_dump(exclude_unset=True) == data
 
 
+def test_correlation_timeline_accepts_k8s_live_source():
+    data = {
+        **_CORRELATION,
+        "timeline_events": [
+            {
+                "timestamp": "2026-11-18T10:00:00Z",
+                "source": "k8s_live",
+                "event_type": "warning",
+                "summary": "Pod warning",
+            }
+        ],
+    }
+    assert CorrelationTimeline.model_validate(data).model_dump(exclude_unset=True) == data
+
+
 @pytest.mark.parametrize("total_events", [True, "2", 1.5])
 def test_job_context_rejects_non_json_integers(total_events):
     with pytest.raises(ValidationError):

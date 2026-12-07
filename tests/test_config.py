@@ -51,6 +51,10 @@ def test_config_defaults(tmp_path: Path) -> None:
     assert config.splunk.token is None
     assert config.splunk.ocp_app_index is None
     assert config.splunk.ocp_infra_index is None
+    assert config.k8s.kubeconfig_path is None
+    assert config.k8s.context is None
+    assert config.k8s.cluster_contexts == {}
+    assert config.k8s.cluster_kubeconfigs == {}
     assert config.job_logs_dir is None
     assert config.max_parallel_jobs == 5
 
@@ -117,6 +121,258 @@ def test_validate_splunk() -> None:
     ]
     assert _config(Path("."), SPLUNK_HOST="host").validate_splunk() == [
         "SPLUNK_USERNAME/SPLUNK_PASSWORD or SPLUNK_TOKEN is required"
+    ]
+
+
+def test_config_parses_k8s_settings(tmp_path: Path) -> None:
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8")
+    config = _config(
+        tmp_path,
+        KUBECONFIG_PATH=str(kubeconfig),
+        K8S_CONTEXT="default-context",
+        K8S_CLUSTER_CONTEXT_MAP='{"cluster-a": "context-a", "cluster-b": "context-b"}',
+    )
+
+    assert config.k8s.kubeconfig_path == kubeconfig
+    assert config.k8s.context == "default-context"
+    assert config.k8s.cluster_contexts == {
+        "cluster-a": "context-a",
+        "cluster-b": "context-b",
+    }
+    assert config.k8s.context_for_cluster("cluster-a") == "context-a"
+    assert config.k8s.context_for_cluster("unknown") == "default-context"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "not-json",
+        "[]",
+        '{"cluster-a": ""}',
+        '{"cluster-a": 1}',
+    ],
+)
+def test_config_rejects_invalid_k8s_cluster_context_map(
+    tmp_path: Path, value: str
+) -> None:
+    with pytest.raises(ValueError, match="K8S_CLUSTER_CONTEXT_MAP"):
+        _config(tmp_path, K8S_CLUSTER_CONTEXT_MAP=value)
+
+
+def test_config_parses_per_cluster_kubeconfigs(tmp_path: Path) -> None:
+    kubeconfig = tmp_path / "ocpv06.kubeconfig"
+    kubeconfig.write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8")
+
+    config = _config(
+        tmp_path,
+        K8S_CLUSTER_KUBECONFIG_MAP=json.dumps({"ocpv06": str(kubeconfig)}),
+    )
+
+    assert config.k8s.cluster_kubeconfigs == {"ocpv06": kubeconfig}
+    assert config.k8s.kubeconfig_for_cluster("ocpv06") == kubeconfig
+    assert config.k8s.kubeconfig_for_cluster("ocpv07") is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "not-json",
+        "[]",
+        '{"ocpv06": ""}',
+        '{"ocpv06": 1}',
+    ],
+)
+def test_config_rejects_invalid_per_cluster_kubeconfig_map(
+    tmp_path: Path, value: str
+) -> None:
+    with pytest.raises(ValueError, match="K8S_CLUSTER_KUBECONFIG_MAP"):
+        _config(tmp_path, K8S_CLUSTER_KUBECONFIG_MAP=value)
+
+
+def test_validate_k8s_uses_mapped_context(tmp_path: Path) -> None:
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text(
+        """
+apiVersion: v1
+kind: Config
+clusters:
+- name: cluster-a
+  cluster:
+    server: https://cluster-a.example.com
+contexts:
+- name: context-a
+  context:
+    cluster: cluster-a
+    user: user-a
+current-context: context-a
+users:
+- name: user-a
+  user:
+    token: test-token
+""".lstrip(),
+        encoding="utf-8",
+    )
+    config = _config(
+        tmp_path,
+        KUBECONFIG_PATH=str(kubeconfig),
+        K8S_CLUSTER_CONTEXT_MAP='{"cluster-a": "context-a"}',
+    )
+
+    assert config.validate_k8s("cluster-a") == []
+    assert config.validate_k8s("cluster-b") == [
+        "Cluster 'cluster-b' is not present in K8S_CLUSTER_CONTEXT_MAP"
+    ]
+    assert config.validate_k8s() == [
+        "Job cluster is required when K8S_CLUSTER_CONTEXT_MAP is configured"
+    ]
+
+    missing_context = _config(
+        tmp_path,
+        KUBECONFIG_PATH=str(kubeconfig),
+        K8S_CLUSTER_CONTEXT_MAP='{"cluster-b": "context-missing"}',
+    )
+    assert missing_context.validate_k8s("cluster-b") == [
+        "Kubernetes context 'context-missing' is not present in "
+        "KUBECONFIG_PATH for cluster 'cluster-b'"
+    ]
+
+
+def test_validate_k8s_accepts_explicit_context_without_current_context(
+    tmp_path: Path,
+) -> None:
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text(
+        """
+apiVersion: v1
+kind: Config
+clusters:
+- name: cluster-a
+  cluster:
+    server: https://cluster-a.example.com
+contexts:
+- name: context-a
+  context:
+    cluster: cluster-a
+    user: user-a
+users:
+- name: user-a
+  user:
+    token: test-token
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    assert _config(
+        tmp_path,
+        KUBECONFIG_PATH=str(kubeconfig),
+        K8S_CONTEXT="context-a",
+    ).validate_k8s() == []
+    assert _config(tmp_path, KUBECONFIG_PATH=str(kubeconfig)).validate_k8s() == [
+        "KUBECONFIG_PATH has no current-context and no K8S_CONTEXT is configured"
+    ]
+
+
+def test_validate_k8s_reports_missing_configuration(tmp_path: Path) -> None:
+    assert _config(tmp_path).validate_k8s() == [
+        "KUBECONFIG_PATH is required for Kubernetes evidence"
+    ]
+
+    missing = tmp_path / "missing-kubeconfig"
+    assert _config(tmp_path, KUBECONFIG_PATH=str(missing)).validate_k8s() == [
+        f"KUBECONFIG_PATH does not exist: {missing}"
+    ]
+
+
+def test_validate_k8s_uses_per_cluster_kubeconfig(tmp_path: Path) -> None:
+    kubeconfig = tmp_path / "ocpv06.kubeconfig"
+    kubeconfig.write_text(
+        """
+apiVersion: v1
+kind: Config
+clusters:
+- name: cluster-a
+  cluster:
+    server: https://cluster-a.example.com
+contexts:
+- name: ocpv06
+  context:
+    cluster: cluster-a
+    user: user-a
+current-context: ocpv06
+users:
+- name: user-a
+  user:
+    token: test-token
+""".lstrip(),
+        encoding="utf-8",
+    )
+    config = _config(
+        tmp_path,
+        K8S_CLUSTER_KUBECONFIG_MAP=json.dumps({"ocpv06": str(kubeconfig)}),
+    )
+
+    assert config.validate_k8s("ocpv06") == []
+    assert config.validate_k8s("ocpv07") == [
+        "Cluster 'ocpv07' is not present in K8S_CLUSTER_KUBECONFIG_MAP"
+    ]
+    assert config.validate_k8s() == [
+        "Job cluster is required when K8S_CLUSTER_KUBECONFIG_MAP is configured"
+    ]
+
+    missing = tmp_path / "missing.kubeconfig"
+    missing_config = _config(
+        tmp_path,
+        K8S_CLUSTER_KUBECONFIG_MAP=json.dumps({"ocpv06": str(missing)}),
+    )
+    assert missing_config.validate_k8s("ocpv06") == [
+        f"Kubernetes kubeconfig for cluster 'ocpv06' does not exist: {missing}"
+    ]
+
+
+def test_validate_k8s_uses_per_cluster_kubeconfig_and_context_maps(
+    tmp_path: Path,
+) -> None:
+    kubeconfig = tmp_path / "ocpv06.kubeconfig"
+    kubeconfig.write_text(
+        """
+apiVersion: v1
+kind: Config
+clusters:
+- name: cluster-a
+  cluster:
+    server: https://cluster-a.example.com
+contexts:
+- name: context-a
+  context:
+    cluster: cluster-a
+    user: user-a
+current-context: context-a
+users:
+- name: user-a
+  user:
+    token: test-token
+""".lstrip(),
+        encoding="utf-8",
+    )
+    config = _config(
+        tmp_path,
+        K8S_CLUSTER_KUBECONFIG_MAP=json.dumps({"ocpv06": str(kubeconfig)}),
+        K8S_CLUSTER_CONTEXT_MAP='{"ocpv06": "context-a"}',
+    )
+
+    assert config.k8s.kubeconfig_for_cluster("ocpv06") == kubeconfig
+    assert config.k8s.context_for_cluster("ocpv06") == "context-a"
+    assert config.validate_k8s("ocpv06") == []
+
+    missing_context = _config(
+        tmp_path,
+        K8S_CLUSTER_KUBECONFIG_MAP=json.dumps({"ocpv06": str(kubeconfig)}),
+        K8S_CLUSTER_CONTEXT_MAP='{"ocpv06": "context-missing"}',
+    )
+    assert missing_context.validate_k8s("ocpv06") == [
+        "Kubernetes context 'context-missing' is not present in "
+        "the kubeconfig for cluster 'ocpv06'"
     ]
 
 

@@ -7,7 +7,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -175,6 +175,34 @@ def _none_if_empty(value: str | None) -> str | None:
     return value or None
 
 
+def _json_string_mapping(
+    value: str | None, key: str, *, value_name: str = "values"
+) -> dict[str, str]:
+    raw = _none_if_empty(value)
+    if raw is None:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{key} must be a JSON object") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{key} must be a JSON object")
+
+    result: dict[str, str] = {}
+    for cluster, context in parsed.items():
+        if (
+            not isinstance(cluster, str)
+            or not isinstance(context, str)
+            or not cluster.strip()
+            or not context.strip()
+        ):
+            raise ValueError(
+                f"{key} must map non-empty cluster names to non-empty {value_name}"
+            )
+        result[cluster.strip()] = context.strip()
+    return result
+
+
 @dataclass
 class SplunkConfig:
     host: str
@@ -195,6 +223,28 @@ class SplunkConfig:
         return "none"
 
 
+@dataclass
+class K8sConfig:
+    kubeconfig_path: Path | None
+    context: str | None
+    cluster_contexts: dict[str, str]
+    cluster_kubeconfigs: dict[str, Path] = field(default_factory=dict)
+
+    def context_for_cluster(self, cluster: str | None) -> str | None:
+        if cluster:
+            mapped = self.cluster_contexts.get(cluster.strip())
+            if mapped:
+                return mapped
+        return self.context
+
+    def kubeconfig_for_cluster(self, cluster: str | None) -> Path | None:
+        if cluster:
+            mapped = self.cluster_kubeconfigs.get(cluster.strip())
+            if mapped:
+                return mapped
+        return self.kubeconfig_path
+
+
 @dataclass(frozen=True)
 class Config:
     """Immutable runtime configuration shared by analysis and batch code."""
@@ -211,6 +261,7 @@ class Config:
     ssh_jumpbox_alias: str
     bastion_ssh_user: str
     max_parallel_jobs: int
+    k8s: K8sConfig = field(default_factory=lambda: K8sConfig(None, None, {}))
 
     @classmethod
     def from_env(
@@ -247,6 +298,26 @@ class Config:
             ocp_infra_index=_none_if_empty(env.get("SPLUNK_OCP_INFRA_INDEX")),
         )
 
+        kubeconfig_path = _none_if_empty(env.get("KUBECONFIG_PATH"))
+        cluster_kubeconfigs = _json_string_mapping(
+            env.get("K8S_CLUSTER_KUBECONFIG_MAP"),
+            "K8S_CLUSTER_KUBECONFIG_MAP",
+            value_name="kubeconfig paths",
+        )
+        k8s = K8sConfig(
+            kubeconfig_path=Path(kubeconfig_path).expanduser() if kubeconfig_path else None,
+            context=_none_if_empty(env.get("K8S_CONTEXT")),
+            cluster_contexts=_json_string_mapping(
+                env.get("K8S_CLUSTER_CONTEXT_MAP"),
+                "K8S_CLUSTER_CONTEXT_MAP",
+                value_name="context names",
+            ),
+            cluster_kubeconfigs={
+                cluster: Path(path).expanduser()
+                for cluster, path in cluster_kubeconfigs.items()
+            },
+        )
+
         job_logs_dir = _none_if_empty(env.get("JOB_LOGS_DIR"))
         state_dir = Path(env.get("RCA_STATE_DIR", str(Path.home() / ".rca"))).expanduser()
         max_parallel_jobs = _positive_int_environment_value(
@@ -256,6 +327,7 @@ class Config:
             environment=env,
             database=database,
             splunk=splunk,
+            k8s=k8s,
             state_dir=state_dir,
             job_logs_dir=Path(job_logs_dir).expanduser() if job_logs_dir else None,
             github_token=_none_if_empty(env.get("GITHUB_TOKEN")),
@@ -321,6 +393,82 @@ class Config:
         if self.splunk.auth_method == "none":
             errors.append("SPLUNK_USERNAME/SPLUNK_PASSWORD or SPLUNK_TOKEN is required")
         return errors
+
+    def validate_k8s(self, cluster: str | None = None) -> list[str]:
+        cluster_name = cluster.strip() if cluster else None
+        if self.k8s.cluster_contexts:
+            if not cluster_name:
+                return [
+                    "Job cluster is required when K8S_CLUSTER_CONTEXT_MAP is configured"
+                ]
+            if cluster_name not in self.k8s.cluster_contexts:
+                return [
+                    f"Cluster '{cluster_name}' is not present in K8S_CLUSTER_CONTEXT_MAP"
+                ]
+
+        if self.k8s.cluster_kubeconfigs:
+            if not cluster_name:
+                return [
+                    "Job cluster is required when K8S_CLUSTER_KUBECONFIG_MAP is configured"
+                ]
+            path = self.k8s.cluster_kubeconfigs.get(cluster_name)
+            if path is None:
+                return [
+                    f"Cluster '{cluster_name}' is not present in "
+                    "K8S_CLUSTER_KUBECONFIG_MAP"
+                ]
+        else:
+            path = self.k8s.kubeconfig_path
+
+        if path is None:
+            return ["KUBECONFIG_PATH is required for Kubernetes evidence"]
+        if not path.is_file():
+            if self.k8s.cluster_kubeconfigs:
+                return [
+                    f"Kubernetes kubeconfig for cluster '{cluster_name}' "
+                    f"does not exist: {path}"
+                ]
+            return [f"KUBECONFIG_PATH does not exist: {path}"]
+
+        source = (
+            "the kubeconfig"
+            if self.k8s.cluster_kubeconfigs
+            else "KUBECONFIG_PATH"
+        )
+        try:
+            import yaml
+        except ImportError:
+            return ["PyYAML is required for Kubernetes evidence"]
+
+        try:
+            with path.open(encoding="utf-8") as stream:
+                kubeconfig = yaml.safe_load(stream)
+        except (OSError, yaml.YAMLError) as exc:
+            return [f"{source} could not be parsed: {exc}"]
+
+        if not isinstance(kubeconfig, dict):
+            return [f"{source} does not contain a kubeconfig object"]
+
+        context_names = {
+            item.get("name")
+            for item in (kubeconfig.get("contexts") or [])
+            if isinstance(item, dict) and item.get("name")
+        }
+        selected_context = self.k8s.context_for_cluster(cluster)
+        current_context = kubeconfig.get("current-context")
+        if selected_context:
+            if selected_context not in context_names:
+                return [
+                    f"Kubernetes context '{selected_context}' is not present in "
+                    f"{source} for cluster '{cluster or 'default'}'"
+                ]
+        elif not current_context:
+            return [f"{source} has no current-context and no K8S_CONTEXT is configured"]
+        elif current_context not in context_names:
+            return [
+                f"Kubernetes context '{current_context}' is not present in {source}"
+            ]
+        return []
 
     def validate_github(self) -> list[str]:
         if not self.github_token or self.github_token == "your-github-token":

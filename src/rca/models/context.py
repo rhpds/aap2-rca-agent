@@ -88,7 +88,7 @@ class CorrelationDetails(SchemaModel):
 
 class TimelineEvent(SchemaModel):
     timestamp: str
-    source: Literal["aap_job", "splunk_ocp"]
+    source: Literal["aap_job", "splunk_ocp", "k8s_live"]
     event_type: Literal["task_failed", "pod_error", "warning", "info"]
     summary: str
     details: dict[str, Any] = None

@@ -35,6 +35,16 @@ claude:
 ssh:
   jumpboxAlias: ci-jumpbox
 
+k8s:
+  enabled: false
+  existingSecret: ""
+  kubeconfigKey: kubeconfig
+  mountPath: /workspace/.kube/config
+  clusterKubeconfigMountPath: /workspace/.kube/clusters
+  clusterKubeconfigs: {}   # AAP cluster name -> key in existingSecret
+  context: ""
+  clusterContexts: {}
+
 secrets:
   # Set to false to skip rendering the Secrets below, e.g. when they already
   # exist in the namespace and are managed outside this chart (GitOps).

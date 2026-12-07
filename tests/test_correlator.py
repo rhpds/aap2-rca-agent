@@ -118,6 +118,86 @@ def test_build_correlation_timeline_structure(correlator_data):
     assert events[0]["timestamp"] < events[1]["timestamp"]
 
 
+def test_build_correlation_timeline_marks_k8s_live_evidence():
+    job_context = {
+        "job_id": "123",
+        "guid": "guid-1",
+        "namespace": "sandbox-guid-1",
+        "time_window": {
+            "started": "2026-11-18T10:00:00Z",
+            "finished": "2026-11-18T10:10:00Z",
+            "duration_seconds": 600,
+        },
+        "failed_tasks": [],
+        "pod_references": [],
+    }
+    k8s_logs = {
+        "job_id": "123",
+        "datasource": "k8s_live",
+        "ocp_logs": [
+            {"timestamp": "2026-11-18T10:02:00Z"},
+        ],
+        "error_logs": [
+            {
+                "timestamp": "2026-11-18T10:03:00Z",
+                "pod_name": "pod-a",
+                "container_name": "app",
+                "message": "Error failed to connect",
+            }
+        ],
+        "warning_events": [
+            {
+                "timestamp": "2026-11-18T10:04:00Z",
+                "reason": "FailedScheduling",
+                "message": "no nodes available",
+                "object_kind": "Pod",
+                "object_name": "pod-a",
+                "count": 3,
+            }
+        ],
+        "pods_found": [{"pod_name": "pod-a", "namespace": "sandbox-guid-1"}],
+    }
+
+    timeline = build_correlation_timeline(job_context, k8s_logs)
+
+    CorrelationTimeline.model_validate(timeline)
+    assert [event["source"] for event in timeline["timeline_events"]] == [
+        "k8s_live",
+        "k8s_live",
+    ]
+    assert [event["event_type"] for event in timeline["timeline_events"]] == [
+        "pod_error",
+        "warning",
+    ]
+    assert timeline["correlation"]["time_overlap"]["overlap_confirmed"] is True
+
+
+def test_analyze_correlation_parses_fractional_timestamps():
+    job_context = {
+        "guid": "guid-1",
+        "namespace": "sandbox-guid-1",
+        "time_window": {
+            "started": "2026-11-18T10:00:00Z",
+            "finished": "2026-11-18T10:10:00Z",
+        },
+        "pod_references": [],
+    }
+    evidence = {
+        "ocp_logs": [
+            {"timestamp": "2026-11-18T10:00:00.500Z"},
+            {"timestamp": "2026-11-18T10:09:59.500Z"},
+        ],
+        "warning_events": [],
+        "pods_found": [],
+    }
+
+    result = _analyze_correlation(job_context, evidence)
+
+    assert result["time_overlap"]["overlap_confirmed"] is True
+    assert result["time_overlap"]["splunk_first_log"] == "2026-11-18T10:00:00.500Z"
+    assert result["time_overlap"]["splunk_last_log"] == "2026-11-18T10:09:59.500Z"
+
+
 # --- _analyze_correlation tests ---
 
 
